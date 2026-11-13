@@ -5676,6 +5676,7 @@ function initAdvancedPage(games) {
   setText("extra-base-hit-percent", formatPercent(advancedMetrics.extraBaseHitPercent));
   setText("chase-rate", formatPercent(advancedMetrics.chaseRate));
   setText("contact-rate", formatPercent(advancedMetrics.contactRate));
+  setText("whiff-rate", formatPercent(advancedMetrics.whiffRate));
   setText("quality-at-bat-percent", formatPercent(advancedMetrics.qualityAtBatPercent));
   setText("on-time-percent", formatPercent(advancedMetrics.onTimePercent));
   setText("early-percent", formatPercent(advancedMetrics.earlyPercent));

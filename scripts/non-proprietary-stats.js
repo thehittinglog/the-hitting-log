@@ -244,6 +244,10 @@
     );
   }
 
+  function isSwingAndMiss(pitch) {
+    return getPitchResult(pitch) === "swinging_strike";
+  }
+
   function getPitchZoneStatus(pitch) {
     const location = pitch?.location && typeof pitch.location === "object" ? pitch.location : null;
     const locationId = location?.id || pitch?.locationId || pitch?.location_id || pitch?.pitch_location ||
@@ -289,6 +293,7 @@
     const timingEntries = completed.map((atBat) => normalizeTiming(atBat?.timing)).filter(Boolean);
     const outOfZonePitches = pitches.filter((pitch) => getPitchZoneStatus(pitch) === false);
     const swings = pitches.filter(isSwing);
+    const swingingMisses = swings.filter(isSwingAndMiss);
     const lineDrives = ballsInPlay.filter((atBat) => getBattedBallType(atBat) === "line_drive").length;
     const groundBalls = ballsInPlay.filter((atBat) => getBattedBallType(atBat) === "ground_ball").length;
     const flyBalls = ballsInPlay.filter((atBat) => getBattedBallType(atBat) === "fly_ball").length;
@@ -325,6 +330,8 @@
       swings: swings.length,
       contactSwings: swings.filter(isContact).length,
       contactRate: calculateRate(swings.filter(isContact).length, swings.length),
+      swingingMisses: swingingMisses.length,
+      whiffRate: calculateRate(swingingMisses.length, swings.length),
       qualityAtBats: completed.filter(isQualityAtBat).length,
       qualityAtBatPercent: calculateRate(completed.filter(isQualityAtBat).length, completed.length),
       timingTotal: timingEntries.length,
@@ -397,6 +404,7 @@
     isContact,
     isHardHitEligible,
     isQualityAtBat,
+    isSwingAndMiss,
     isSwing,
     normalizeKey,
     normalizeOutcome,

@@ -2086,6 +2086,10 @@ body[data-page="games"] .games-season-snapshot-grid .stat-card:nth-child(7) {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
+.approach-discipline-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
 .stat-card,
 .mini-card {
   border: 1px solid var(--line);

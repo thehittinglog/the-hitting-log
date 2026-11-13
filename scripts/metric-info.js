@@ -158,6 +158,12 @@
       formula: "Contact Swings / Total Swings x 100",
       explanation: "Contact rate helps evaluate bat-to-ball skill and swing decisions.",
     },
+    whiffRate: {
+      title: "Whiff Rate (Whiff%)",
+      definition: "The percentage of a hitter's total swings that result in a swing and miss. Calculated by dividing swings and misses by total swings.",
+      formula: "Swings and Misses / Total Swings x 100",
+      explanation: "Whiff rate shows how often a recorded swing does not make contact.",
+    },
     qualityAtBatPercent: {
       title: "Quality At-Bat %",
       definition: "The percentage of plate appearances that met the app's quality at-bat criteria.",
