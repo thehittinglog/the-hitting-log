@@ -3,11 +3,19 @@
   const accountsKey = "hitting-log-accounts";
   const currentUserKey = "hitting-log-current-user";
   const gamesTable = "hitting_log_games";
+  const draftsTable = "hitting_log_drafts";
   const profilesTable = "hitting_log_profiles";
   let gamesCache = [];
   let profileCache = null;
   let authenticatedUser = null;
   let initialized = false;
+  let offlineStore = null;
+  let syncTimer = null;
+  let syncRunning = false;
+  let syncRequested = false;
+  let syncRetryCount = 0;
+  let saveStatus = "saved";
+  const saveStatusListeners = new Set();
   const hitResults = new Set(["Single", "Double", "Triple", "Home Run"]);
   const outResults = new Set(["Out"]);
   const resultLabels = {
@@ -65,6 +73,62 @@
     "drag bunt": "Drag Bunt",
   };
   const pitchLocations = window.hittingLogPitchGrid?.locations || [];
+
+  function setSaveStatus(status, details = {}) {
+    saveStatus = status;
+    saveStatusListeners.forEach((listener) => listener({ status, ...details }));
+  }
+
+  function subscribeToSaveStatus(listener) {
+    if (typeof listener !== "function") return () => {};
+    saveStatusListeners.add(listener);
+    listener({ status: saveStatus });
+    return () => saveStatusListeners.delete(listener);
+  }
+
+  function getDeviceId() {
+    const key = "hitting-log-device-id";
+    let deviceId = localStorage.getItem(key);
+    if (!deviceId) {
+      deviceId = window.crypto?.randomUUID?.() || `device-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      localStorage.setItem(key, deviceId);
+    }
+    return deviceId;
+  }
+
+  function getGameSync(game) {
+    return game?._sync && typeof game._sync === "object" ? game._sync : {};
+  }
+
+  function isBrowserOffline() {
+    return typeof navigator !== "undefined" && navigator.onLine === false;
+  }
+
+  function isRecoverableCloudError(error) {
+    const status = Number(error?.status || error?.httpStatus);
+    const message = String(error?.message || "");
+    return isBrowserOffline()
+      || status === 401
+      || status === 403
+      || status >= 500
+      || /failed to fetch|network|load failed|offline|jwt|session|token/i.test(message);
+  }
+
+  function withNextLocalRevision(game) {
+    const current = getGameSync(game);
+    const updatedAt = new Date().toISOString();
+    return {
+      ...game,
+      clientUpdatedAt: updatedAt,
+      _sync: {
+        ...current,
+        deviceId: getDeviceId(),
+        clientRevision: Math.max(0, Number(current.clientRevision) || 0) + 1,
+        serverVersion: Math.max(0, Number(current.serverVersion) || 0),
+        updatedAt,
+      },
+    };
+  }
 
   function normalizeEmail(email) {
     return String(email || "").trim().toLowerCase();
@@ -159,10 +223,13 @@
   }
 
   async function getVerifiedUser(client) {
-    const { data, error } = await client.auth.getUser();
-    if (error) {
-      throw error;
+    if (typeof client.auth.getSession === "function") {
+      const sessionResult = await client.auth.getSession();
+      const sessionUser = sessionResult.data?.session?.user;
+      if (sessionUser?.id) return sessionUser;
     }
+    const { data, error } = await client.auth.getUser();
+    if (error) throw error;
     if (!data?.user?.id) {
       throw new Error("No authenticated Supabase user is available.");
     }
@@ -386,24 +453,250 @@
     const user = requireUser();
     logOperation("games load started");
     try {
-      const { data, error } = await client
+      let gamesResult = await client
         .from(gamesTable)
-        .select("game_id, payload, updated_at")
+        .select("game_id, payload, updated_at, server_version")
         .eq("user_id", user.id);
-
-      if (error) {
-        throw error;
+      if (isMissingProfileColumnError(gamesResult.error, "server_version")) {
+        gamesResult = await client.from(gamesTable).select("game_id, payload, updated_at").eq("user_id", user.id);
       }
+      if (gamesResult.error) throw gamesResult.error;
 
-      gamesCache = (data || [])
-        .map((row) => normalizeStoredGame(row.payload))
-        .filter((game) => game && typeof game === "object");
+      let draftsResult;
+      try {
+        draftsResult = await client
+          .from(draftsTable)
+          .select("game_id, payload, updated_at, server_version")
+          .eq("user_id", user.id);
+      } catch (draftReadError) {
+        if (!/Unexpected table: hitting_log_drafts/.test(draftReadError?.message || "")) throw draftReadError;
+        draftsResult = { data: [], error: null };
+      }
+      if (draftsResult.error?.code === "42P01" || /hitting_log_drafts.*(?:does not exist|schema cache)/i.test(draftsResult.error?.message || "")) {
+        draftsResult = { data: [], error: null };
+      }
+      if (draftsResult.error) throw draftsResult.error;
+
+      const rowsByGameId = new Map();
+      const taggedRows = [
+        ...(Array.isArray(gamesResult.data) ? gamesResult.data.map((row) => ({ ...row, source: "game" })) : []),
+        ...(Array.isArray(draftsResult.data) ? draftsResult.data.map((row) => ({ ...row, source: "draft" })) : []),
+      ];
+      taggedRows.forEach((row) => {
+        const gameId = row.game_id || getGameIdentity(row.payload);
+        if (!gameId) return;
+        if (!rowsByGameId.has(gameId)) rowsByGameId.set(gameId, []);
+        rowsByGameId.get(gameId).push(row);
+      });
+      const pendingDeleteIds = new Set((await offlineStore.loadMutations())
+        .filter((mutation) => mutation.type === "delete")
+        .map((mutation) => mutation.gameId));
+      const cloudGames = Array.from(rowsByGameId.values()).map((rows) => {
+        const draftRow = rows.find((row) => row.source === "draft");
+        const chosen = rows.slice().sort((left, right) => {
+          const timeDifference = String(right.updated_at || "").localeCompare(String(left.updated_at || ""));
+          return timeDifference || (right.source === "draft" ? 1 : -1);
+        })[0];
+        return normalizeStoredGame({
+          ...chosen.payload,
+          _sync: {
+            ...(chosen.payload?._sync || {}),
+            serverVersion: chosen.source === "draft"
+              ? Number(chosen.server_version) || 0
+              : Number(chosen.server_version) || Number(chosen.payload?._sync?.serverVersion) || 0,
+            draftServerVersion: Number(draftRow?.server_version) || 0,
+            cloudUpdatedAt: chosen.updated_at || null,
+          },
+        });
+      }).filter((game) => game && typeof game === "object" && !pendingDeleteIds.has(getGameIdentity(game)));
+      const localById = new Map(gamesCache.map((game) => [getGameIdentity(game), game]));
+      cloudGames.forEach((game) => {
+        const gameId = getGameIdentity(game);
+        const local = localById.get(gameId);
+        const localHasPendingRevision = Number(getGameSync(local).clientRevision) > Number(getGameSync(local).acknowledgedRevision);
+        if (!local || !localHasPendingRevision) localById.set(gameId, game);
+      });
+      gamesCache = Array.from(localById.values());
+      await Promise.all(gamesCache.map((game) => offlineStore?.saveGame(game)));
       logOperation("games load succeeded", { count: gamesCache.length });
       return gamesCache;
     } catch (error) {
       logFailure("games load", error);
       throw error;
     }
+  }
+
+  async function persistGameMutation(game) {
+    const user = requireUser();
+    const sync = getGameSync(game);
+    const mutation = {
+      type: "upsert",
+      gameId: getGameIdentity(game),
+      game,
+      revision: Number(sync.clientRevision) || 0,
+      baseServerVersion: Number(sync.serverVersion) || 0,
+    };
+    if (typeof offlineStore.saveGameMutation === "function") await offlineStore.saveGameMutation(game, mutation);
+    else {
+      await offlineStore.saveGame(game);
+      await offlineStore.queueMutation(mutation);
+    }
+    setSaveStatus(isBrowserOffline() ? "offline" : "saving", { gameId: game.id });
+    scheduleSync();
+    logOperation("game saved on device", { gameId: game.id, revision: sync.clientRevision, userId: user.id });
+  }
+
+  function isDraftGame(game) {
+    return game?.status === "in_progress";
+  }
+
+  async function syncMutation(client, mutation) {
+    const user = requireUser();
+    if (mutation.type === "delete") {
+      const gameDelete = await client.from(gamesTable).delete().eq("user_id", user.id).eq("game_id", mutation.gameId);
+      if (gameDelete.error) throw gameDelete.error;
+      try {
+        const draftDelete = await client.from(draftsTable).delete().eq("user_id", user.id).eq("game_id", mutation.gameId);
+        if (draftDelete.error && draftDelete.error.code !== "42P01") throw draftDelete.error;
+      } catch (draftDeleteError) {
+        if (!/Unexpected table: hitting_log_drafts/.test(draftDeleteError?.message || "")) throw draftDeleteError;
+      }
+      const gameCheck = await client.from(gamesTable).select("game_id").eq("user_id", user.id).eq("game_id", mutation.gameId).limit(1);
+      if (gameCheck.error) throw gameCheck.error;
+      if (!Array.isArray(gameCheck.data) || gameCheck.data.length) throw new Error("Supabase did not confirm the deleted game.");
+      try {
+        const draftCheck = await client.from(draftsTable).select("game_id").eq("user_id", user.id).eq("game_id", mutation.gameId).limit(1);
+        if (draftCheck.error && draftCheck.error.code !== "42P01") throw draftCheck.error;
+        if (Array.isArray(draftCheck.data) && draftCheck.data.length) throw new Error("Supabase did not confirm the deleted draft.");
+      } catch (draftCheckError) {
+        if (!/Unexpected table: hitting_log_drafts/.test(draftCheckError?.message || "")) throw draftCheckError;
+      }
+      return { saved: true, serverVersion: 0 };
+    }
+    const game = normalizeStoredGame(mutation.game);
+    const sync = getGameSync(game);
+    const rpcResult = typeof client.rpc === "function" ? await client.rpc("save_hitting_log_game_versioned", {
+      p_game_id: mutation.gameId,
+      p_payload: game,
+      p_is_draft: isDraftGame(game),
+      p_base_server_version: Number(mutation.baseServerVersion) || 0,
+      p_client_revision: Number(mutation.revision) || 0,
+      p_device_id: sync.deviceId || getDeviceId(),
+      p_client_updated_at: game.clientUpdatedAt || sync.updatedAt || new Date().toISOString(),
+    }) : { data: null, error: { code: "42883", message: "save_hitting_log_game_versioned is unavailable" } };
+
+    if (rpcResult.error && (rpcResult.error.code === "42883" || /save_hitting_log_game_versioned/i.test(rpcResult.error.message || ""))) {
+      const targetTable = isDraftGame(game) ? draftsTable : gamesTable;
+      const { data, error } = await client.from(targetTable).upsert([{
+        user_id: user.id, game_id: mutation.gameId, payload: game, updated_at: new Date().toISOString(),
+      }], { onConflict: "user_id,game_id" }).select("user_id, game_id");
+      if (error) throw error;
+      if (!Array.isArray(data) || data[0]?.user_id !== user.id) throw new Error("Supabase did not confirm the saved game.");
+      if (!isDraftGame(game)) {
+        try {
+          await client.from(draftsTable).delete().eq("user_id", user.id).eq("game_id", mutation.gameId);
+        } catch (draftDeleteError) {
+          if (!/Unexpected table: hitting_log_drafts/.test(draftDeleteError?.message || "")) throw draftDeleteError;
+        }
+      }
+      return { saved: true, serverVersion: Number(sync.serverVersion) || 0 };
+    }
+    if (rpcResult.error) throw rpcResult.error;
+    const result = Array.isArray(rpcResult.data) ? rpcResult.data[0] : rpcResult.data;
+    return {
+      saved: result?.saved !== false,
+      conflict: result?.conflict === true,
+      serverVersion: Number(result?.server_version) || Number(sync.serverVersion) || 0,
+    };
+  }
+
+  async function flushSyncQueue() {
+    if (syncRunning) {
+      syncRequested = true;
+      return;
+    }
+    if (!offlineStore || !authenticatedUser?.id) return;
+    if (isBrowserOffline()) {
+      setSaveStatus("offline");
+      return;
+    }
+    syncRunning = true;
+    window.clearTimeout?.(syncTimer);
+    try {
+      const client = await getClient();
+      const mutations = await offlineStore.loadMutations();
+      if (!mutations.length) {
+        syncRetryCount = 0;
+        setSaveStatus("saved");
+        return;
+      }
+      setSaveStatus("saving");
+      for (const mutation of mutations) {
+        const result = await syncMutation(client, mutation);
+        if (result.conflict || !result.saved) {
+          setSaveStatus("conflict", { gameId: mutation.gameId });
+          return;
+        }
+        const index = gamesCache.findIndex((game) => getGameIdentity(game) === mutation.gameId);
+        if (index >= 0) {
+          const sync = getGameSync(gamesCache[index]);
+          gamesCache[index] = {
+            ...gamesCache[index],
+            _sync: {
+              ...sync,
+              serverVersion: result.serverVersion,
+              acknowledgedRevision: Math.max(Number(sync.acknowledgedRevision) || 0, Number(mutation.revision) || 0),
+              cloudUpdatedAt: new Date().toISOString(),
+            },
+          };
+          await offlineStore.saveGame(gamesCache[index]);
+        }
+        await offlineStore.acknowledgeMutation(mutation.gameId, mutation.revision);
+        const newerMutation = (await offlineStore.loadMutations()).find((pending) => (
+          pending.gameId === mutation.gameId && Number(pending.revision) > Number(mutation.revision)
+        ));
+        if (newerMutation) {
+          await offlineStore.queueMutation({
+            ...newerMutation,
+            baseServerVersion: result.serverVersion,
+            game: {
+              ...newerMutation.game,
+              _sync: { ...getGameSync(newerMutation.game), serverVersion: result.serverVersion },
+            },
+          });
+        }
+      }
+      syncRetryCount = 0;
+      const remainingMutations = await offlineStore.loadMutations();
+      if (remainingMutations.length) {
+        setSaveStatus("saving");
+        scheduleSync(50);
+      } else {
+        setSaveStatus("saved");
+      }
+    } catch (error) {
+      if (/FREE_GAME_LIMIT_REACHED|invalid game payload/i.test(String(error?.message || ""))) {
+        setSaveStatus("conflict", { error });
+        logFailure("offline queue requires user action", error);
+        return;
+      }
+      syncRetryCount += 1;
+      setSaveStatus(isBrowserOffline() ? "offline" : "retrying", { error });
+      const delay = Math.min(60000, 1000 * (2 ** Math.min(syncRetryCount, 6)));
+      if (typeof window.setTimeout === "function") syncTimer = window.setTimeout(flushSyncQueue, delay);
+      logFailure("offline queue sync", error, { retryInMs: delay });
+    } finally {
+      syncRunning = false;
+      if (syncRequested) {
+        syncRequested = false;
+        void flushSyncQueue();
+      }
+    }
+  }
+
+  function scheduleSync(delay = 750) {
+    window.clearTimeout?.(syncTimer);
+    if (typeof window.setTimeout === "function") syncTimer = window.setTimeout(flushSyncQueue, delay);
   }
 
   async function upsertGamesToCloud(games, clientOverride) {
@@ -476,19 +769,55 @@
 
     let stage = "supabase_client";
     let client = null;
+    let cloudAvailable = true;
     try {
       client = await getClient();
       stage = "authenticated_user";
       authenticatedUser = await getVerifiedUser(client);
       logOperation("authenticated user load succeeded");
+      stage = "device_cache";
+      if (window.hittingLogOfflineStore?.createStore) {
+        offlineStore = await window.hittingLogOfflineStore.createStore(authenticatedUser.id);
+      } else {
+        const memoryMutations = new Map();
+        offlineStore = {
+          loadGames: async () => [], saveGame: async () => {}, deleteGame: async (gameId) => memoryMutations.delete(gameId),
+          saveGameMutation: async (_game, mutation) => memoryMutations.set(mutation.gameId, mutation),
+          queueMutation: async (mutation) => memoryMutations.set(mutation.gameId, mutation),
+          queueDelete: async (gameId, revision) => memoryMutations.set(gameId, { type: "delete", gameId, revision }),
+          loadMutations: async () => Array.from(memoryMutations.values()),
+          acknowledgeMutation: async (gameId, revision) => {
+            if (Number(memoryMutations.get(gameId)?.revision) <= Number(revision)) memoryMutations.delete(gameId);
+          },
+        };
+      }
+      gamesCache = (await offlineStore.loadGames()).map(normalizeStoredGame);
+      const cachedGamesById = new Map(gamesCache.map((game) => [getGameIdentity(game), game]));
+      (await offlineStore.loadMutations()).forEach((mutation) => {
+        if (mutation.type === "delete") cachedGamesById.delete(mutation.gameId);
+        else if (mutation.game) cachedGamesById.set(mutation.gameId, normalizeStoredGame(mutation.game));
+      });
+      gamesCache = Array.from(cachedGamesById.values());
       stage = "cloud_reads";
-      await Promise.all([loadGamesFromCloud(client), loadProfileFromCloud(client)]);
-      stage = "profile_initialization";
-      await migrateLegacyProfile(client);
-      stage = "legacy_games_migration";
-      await migrateLegacyGames(client);
+      try {
+        await Promise.all([loadGamesFromCloud(client), loadProfileFromCloud(client)]);
+      } catch (cloudError) {
+        if (!isRecoverableCloudError(cloudError)) throw cloudError;
+        cloudAvailable = false;
+        setSaveStatus(isBrowserOffline() ? "offline" : "retrying", { error: cloudError });
+        logFailure("cloud reads deferred after a recoverable interruption", cloudError);
+      }
+      if (cloudAvailable) {
+        stage = "profile_initialization";
+        await migrateLegacyProfile(client);
+        stage = "legacy_games_migration";
+        await migrateLegacyGames(client);
+      }
       localStorage.removeItem(currentUserKey);
       initialized = true;
+      window.addEventListener?.("online", () => void flushSyncQueue());
+      window.addEventListener?.("offline", () => setSaveStatus("offline"));
+      void flushSyncQueue();
       return { games: getSavedGames(), profile: profileCache, user: authenticatedUser };
     } catch (error) {
       logFailure("initialization", error, {
@@ -506,6 +835,7 @@
     gamesCache = [];
     profileCache = null;
     authenticatedUser = null;
+    offlineStore = null;
     initialized = false;
     logOperation("in-memory data cleared");
   }
@@ -546,7 +876,22 @@
 
   async function saveGame(game) {
     const games = getSavedGames();
-    const savedGame = normalizeStoredGame(game);
+    const currentGame = games.find((saved) => getGameIdentity(saved) === getGameIdentity(game));
+    const currentSync = getGameSync(currentGame);
+    const incomingSync = getGameSync(game);
+    const transitioningCompletedGameToDraft = !isDraftGame(currentGame) && isDraftGame(game) && Boolean(currentGame);
+    const savedGame = normalizeStoredGame(withNextLocalRevision({
+      ...game,
+      _sync: {
+        ...incomingSync,
+        ...currentSync,
+        clientRevision: Math.max(Number(currentSync.clientRevision) || 0, Number(incomingSync.clientRevision) || 0),
+        ...(transitioningCompletedGameToDraft ? {
+          completedServerVersion: Number(currentSync.serverVersion) || 0,
+          serverVersion: Number(currentSync.draftServerVersion) || 0,
+        } : {}),
+      },
+    }));
     const gameId = getGameIdentity(savedGame);
     const existingIndex = games.findIndex((saved) => {
       const savedId = saved && saved.id ? saved.id : `${saved?.date || ""}-${saved?.opponent || ""}`;
@@ -559,13 +904,21 @@
       games.push(savedGame);
     }
 
-    await upsertGamesToCloud([savedGame]);
     gamesCache = games;
-    return savedGame;
+    setSaveStatus("saving", { gameId: savedGame.id });
+    try {
+      await persistGameMutation(savedGame);
+      if (typeof window.setTimeout !== "function") await flushSyncQueue();
+      return savedGame;
+    } catch (error) {
+      setSaveStatus("conflict", { gameId: savedGame.id, error });
+      throw error;
+    }
   }
 
   async function saveGameBatch(games) {
-    const normalizedGames = await upsertGamesToCloud(games);
+    const normalizedGames = [];
+    for (const game of games) normalizedGames.push(await saveGame(game));
     const gamesById = new Map(gamesCache.map((game) => [getGameIdentity(game), game]));
     normalizedGames.forEach((game) => gamesById.set(getGameIdentity(game), game));
     gamesCache = Array.from(gamesById.values());
@@ -573,35 +926,18 @@
   }
 
   async function deleteGame(gameId) {
-    const client = await getClient();
     const user = requireUser();
+    const deletedGame = gamesCache.find((game) => getGameIdentity(game) === gameId) || null;
     logOperation("game delete started", { gameId });
     try {
-      const { error } = await client
-        .from(gamesTable)
-        .delete()
-        .eq("user_id", user.id)
-        .eq("game_id", gameId);
-      if (error) {
-        throw error;
-      }
-
-      const { data: remainingRows, error: verificationError } = await client
-        .from(gamesTable)
-        .select("game_id")
-        .eq("user_id", user.id)
-        .eq("game_id", gameId)
-        .limit(1);
-      if (verificationError) {
-        throw verificationError;
-      }
-      if (!Array.isArray(remainingRows) || remainingRows.length > 0) {
-        throw new Error("Supabase did not confirm the deleted game.");
-      }
-
       gamesCache = gamesCache.filter((game) => getGameIdentity(game) !== gameId);
-      logOperation("game delete succeeded", { gameId });
+      await offlineStore?.queueDelete(gameId, Date.now());
+      setSaveStatus(isBrowserOffline() ? "offline" : "saving", { gameId });
+      scheduleSync(0);
+      if (typeof window.setTimeout !== "function") await flushSyncQueue();
+      logOperation("game delete saved on device", { gameId, userId: user.id });
     } catch (error) {
+      if (deletedGame && !gamesCache.some((game) => getGameIdentity(game) === gameId)) gamesCache.push(deletedGame);
       logFailure("game delete", error, { gameId });
       throw error;
     }
@@ -795,4 +1131,7 @@
   window.getAllPitches = getAllPitches;
   window.normalizeResultName = normalizeResultName;
   window.getChartDataForFilter = getChartDataForFilter;
+  window.flushHittingLogSyncQueue = flushSyncQueue;
+  window.subscribeHittingLogSaveStatus = subscribeToSaveStatus;
+  window.getHittingLogSaveStatus = () => saveStatus;
 })();

@@ -161,7 +161,9 @@ async function readUserHittingData(accessToken, userId) {
     handedness: ["right", "left"].includes(profiles?.[0]?.handedness) ? profiles[0].handedness : null,
     dateOfBirth: profiles?.[0]?.date_of_birth || null,
     guardianPermissionConfirmedAt: profiles?.[0]?.guardian_permission_confirmed_at || null,
-    games: (Array.isArray(gameRows) ? gameRows : []).map((row) => row?.payload).filter(Boolean),
+    games: (Array.isArray(gameRows) ? gameRows : [])
+      .map((row) => row?.payload)
+      .filter((game) => game && game.status !== "in_progress"),
   };
 }
 

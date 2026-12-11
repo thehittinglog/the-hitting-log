@@ -196,16 +196,14 @@ async function initialize(options) {
   assert.equal(missingOptionalProfileValues.result.profile.handedness, null);
   assert.equal(missingOptionalProfileValues.result.profile.dateOfBirth, null);
 
-  await assert.rejects(
-    initialize({
-      supportsHandedness: true,
-      supportsEligibility: true,
-      initialProfile: null,
-      games: [],
-      profileReadError: { code: "PGRST000", message: "Database connection failed", status: 503 },
-    }),
-    (error) => error.code === "PGRST000" && error.status === 503,
-  );
+  const interruptedCloudLoad = await initialize({
+    supportsHandedness: true,
+    supportsEligibility: true,
+    initialProfile: null,
+    games: [],
+    profileReadError: { code: "PGRST000", message: "Database connection failed", status: 503 },
+  });
+  assert.deepEqual(Array.from(interruptedCloudLoad.result.games), [], "a temporary cloud failure should not eject the active session");
 
   const existingWithEmptyNestedData = await initialize({
     supportsHandedness: true,

@@ -18,7 +18,7 @@ function getTournamentId(game) {
 }
 
 function buildApprovedScoreResponse(games) {
-  const safeGames = Array.isArray(games) ? games : [];
+  const safeGames = (Array.isArray(games) ? games : []).filter((game) => game?.status !== "in_progress");
   const gameScores = {};
   const tournamentAtBats = new Map();
   const allAtBats = [];

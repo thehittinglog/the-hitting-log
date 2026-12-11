@@ -686,6 +686,8 @@ function normalizeGame(game) {
     id: typeof game.id === "string" ? game.id : createId("game"),
     date: game.date || "",
     opponent: game.opponent || "",
+    athleteName: typeof game.athleteName === "string" ? game.athleteName : "",
+    athleteKey: typeof game.athleteKey === "string" ? game.athleteKey : "",
     finalScore: typeof game.finalScore === "string" ? game.finalScore : "",
     tournamentId: typeof game.tournamentId === "string" && game.tournamentId ? game.tournamentId : null,
     tournamentName: typeof game.tournamentName === "string" && game.tournamentName ? game.tournamentName : null,
@@ -696,6 +698,11 @@ function normalizeGame(game) {
       ? normalizeAtBat(game.pendingAtBat)
       : null,
     recordingStep: typeof game.recordingStep === "string" ? game.recordingStep : "at_bat_details",
+    recordingState: game.recordingState && typeof game.recordingState === "object"
+      ? JSON.parse(JSON.stringify(game.recordingState))
+      : null,
+    clientUpdatedAt: typeof game.clientUpdatedAt === "string" ? game.clientUpdatedAt : "",
+    _sync: game._sync && typeof game._sync === "object" ? { ...game._sync } : {},
   };
 
   if (Array.isArray(game.atBats)) {
@@ -845,7 +852,7 @@ async function upsertSavedGame(games, game) {
     throw error;
   }
 
-  await refreshHlpScoresSafely();
+  if (!gameLifecycle.isInProgress(savedGame)) await refreshHlpScoresSafely();
 
   return savedGame;
 }
@@ -936,9 +943,10 @@ function getRateStats(games) {
 }
 
 function updateSummaryCards(games) {
-  const totals = getRateStats(games);
+  const completedGames = games.filter((game) => !gameLifecycle.isInProgress(game));
+  const totals = getRateStats(completedGames);
   const summaryMap = {
-    "games-count": games.length,
+    "games-count": completedGames.length,
     "plate-appearances-total": totals.plateAppearances,
     "at-bats-total": totals.atBats,
     "hits-total": totals.hits,
@@ -1430,10 +1438,11 @@ function setText(id, value) {
 }
 
 function initDashboard(games) {
-  updateSummaryCards(games);
-  renderGamesTable(games, "recent-games-body", "recent-games-empty", 5);
+  const completedGames = games.filter((game) => !gameLifecycle.isInProgress(game));
+  updateSummaryCards(completedGames);
+  renderGamesTable(completedGames, "recent-games-body", "recent-games-empty", 5);
 
-  const sortedGames = sortGamesByDateDesc(games);
+  const sortedGames = sortGamesByDateDesc(completedGames);
   const bestGame = sortedGames.reduce((best, game) => {
     const gameStats = getGameStats(game);
 
@@ -1454,6 +1463,64 @@ function initDashboard(games) {
   setText("last-opponent", sortedGames[0] ? sortedGames[0].opponent : "None");
   setText("last-five-average", formatRate(lastFiveRates.battingAverage));
   setText("last-five-ops", formatRate(lastFiveRates.ops));
+
+  const drafts = games
+    .filter((game) => gameLifecycle.isInProgress(game))
+    .sort((a, b) => String(b.clientUpdatedAt || b._sync?.updatedAt || "").localeCompare(String(a.clientUpdatedAt || a._sync?.updatedAt || "")));
+  const main = document.querySelector("main.page-shell");
+  if (drafts.length && main) {
+    const section = document.createElement("section");
+    const heading = document.createElement("div");
+    const title = document.createElement("h2");
+    const list = document.createElement("div");
+    section.className = "panel draft-recovery-panel";
+    heading.className = "section-heading";
+    list.className = "draft-recovery-list";
+    title.textContent = drafts.length === 1 ? "Resume unfinished game" : "Resume unfinished games";
+    heading.appendChild(title);
+    section.append(heading, list);
+    drafts.forEach((draft) => {
+      const row = document.createElement("article");
+      const copy = document.createElement("div");
+      const actions = document.createElement("div");
+      const details = document.createElement("p");
+      const saved = document.createElement("p");
+      const resume = document.createElement("a");
+      const discard = document.createElement("button");
+      const athlete = draft.athleteName || window.getHittingLogProfile?.()?.athleteName || "Athlete";
+      const lastSavedAt = draft.clientUpdatedAt || draft._sync?.updatedAt;
+      row.className = "draft-recovery-row";
+      actions.className = "builder-actions";
+      details.textContent = `${athlete} · ${draft.opponent ? `vs. ${draft.opponent}` : "Opponent not entered"} · ${formatDisplayDate(draft.date)}`;
+      details.className = "section-copy";
+      saved.className = "draft-last-saved";
+      saved.textContent = lastSavedAt ? `Last saved ${new Date(lastSavedAt).toLocaleString()}` : "Saved on this device";
+      resume.className = "button-link";
+      resume.href = `games.html?resumeGameId=${encodeURIComponent(draft.id)}`;
+      resume.textContent = "Resume Game";
+      discard.type = "button";
+      discard.className = "secondary-button";
+      discard.textContent = "Discard Draft";
+      discard.addEventListener("click", async () => {
+        if (!window.confirm(`Discard the unfinished game against ${draft.opponent || "this opponent"}? This cannot be undone.`)) return;
+        discard.disabled = true;
+        try {
+          await window.deleteGameFromCloud?.(draft.id);
+          row.remove();
+          if (!list.children.length) section.remove();
+        } catch (error) {
+          discard.disabled = false;
+          saved.textContent = "The draft could not be discarded. Please try again.";
+          saved.classList.add("is-error");
+        }
+      });
+      copy.append(details, saved);
+      actions.append(resume, discard);
+      row.append(copy, actions);
+      list.appendChild(row);
+    });
+    main.insertBefore(section, main.children[1] || null);
+  }
 }
 
 function createEmptyAtBat() {
@@ -1854,6 +1921,7 @@ function initGamesPage(games, membershipState = null) {
   const addAtBatButton = document.getElementById("add-at-bat-button");
   const finishGameButton = document.getElementById("finish-game-button");
   const atBatList = document.getElementById("at-bat-list");
+  const saveStatus = document.getElementById("save-status");
 
   if (
     !homeView ||
@@ -1927,7 +1995,8 @@ function initGamesPage(games, membershipState = null) {
     !saveGameButton ||
     !addAtBatButton ||
     !finishGameButton ||
-    !atBatList
+    !atBatList ||
+    !saveStatus
   ) {
     return;
   }
@@ -1971,7 +2040,21 @@ function initGamesPage(games, membershipState = null) {
     draftAutosaveTimer: null,
     draftAutosavePromise: Promise.resolve(),
     draftAutosaveRevision: 0,
+    pendingDeviceWrites: 0,
+    devicePersistenceFailed: false,
   };
+  const saveStatusLabels = {
+    saving: "Saving...",
+    saved: "All changes saved",
+    offline: "Saved on device — waiting for connection",
+    retrying: "Sync failed — retrying",
+    conflict: "Unsaved changes — action required",
+  };
+  const unsubscribeSaveStatus = window.subscribeHittingLogSaveStatus?.(({ status }) => {
+    saveStatus.textContent = saveStatusLabels[status] || saveStatusLabels.saving;
+    saveStatus.dataset.status = status || "saving";
+  });
+  window.addEventListener("pagehide", () => unsubscribeSaveStatus?.(), { once: true });
   let lastDeleteGameModalFocus = null;
   let viewAtBatResizeObserver = null;
   let viewAtBatRenderToken = 0;
@@ -2225,10 +2308,13 @@ function initGamesPage(games, membershipState = null) {
 
   function createDraftGame() {
     const tournament = state.activeTournament;
+    const athleteName = String(getCurrentAccount()?.athleteName || "").trim();
     return {
       id: createId("game"),
       date: dateInput.value || getDefaultDate(),
       opponent: opponentInput.value.trim(),
+      athleteName,
+      athleteKey: athleteName ? athleteName.toLowerCase().replace(/\s+/g, "-") : `user-${gamesOwnerUserId}`,
       atBats: [],
       tournamentId: tournament ? tournament.id : null,
       tournamentName: tournament ? tournament.name : null,
@@ -2279,7 +2365,7 @@ function initGamesPage(games, membershipState = null) {
   }
 
   function hasReachedGameLimit() {
-    return !hasUnlimitedGames && games.length >= gameLimit;
+    return !hasUnlimitedGames && games.filter((game) => !gameLifecycle.isInProgress(game)).length >= gameLimit;
   }
 
   function showGameLimitMessage(target = gamesMessage) {
@@ -2381,8 +2467,8 @@ function initGamesPage(games, membershipState = null) {
 
     gameCompletionActions.hidden = !hasSavedAtBats;
     gameCompletionActions.style.display = hasSavedAtBats ? "" : "none";
-    saveGameButton.hidden = !hasSavedAtBats;
-    saveGameButton.style.display = hasSavedAtBats ? "" : "none";
+    saveGameButton.hidden = true;
+    saveGameButton.style.display = "none";
     finishGameButton.hidden = !hasSavedAtBats || isTournamentGame;
     finishGameButton.style.display = hasSavedAtBats && !isTournamentGame ? "" : "none";
     tournamentGameActions.hidden = !hasSavedAtBats || !isTournamentGame;
@@ -2462,7 +2548,9 @@ function initGamesPage(games, membershipState = null) {
           completed: normalizedGame.tournamentCompleted === true,
         }
       : null;
-    state.draftGame = normalizedGame;
+    state.draftGame = startNewAtBat && !gameLifecycle.isInProgress(normalizedGame)
+      ? normalizeGame({ ...normalizedGame, status: gameLifecycle.IN_PROGRESS })
+      : normalizedGame;
     dateInput.value = normalizedGame.date || getDefaultDate();
     opponentInput.value = normalizedGame.opponent || "";
     state.activeAtBat = startNewAtBat
@@ -2472,12 +2560,15 @@ function initGamesPage(games, membershipState = null) {
       : normalizedGame.pendingAtBat
         ? cloneAtBatForWorkflow(normalizedGame.pendingAtBat)
         : null;
-    state.activePitch = null;
-    state.activePitchIndex = null;
-    state.activePitchCompleted = false;
+    const recordingState = normalizedGame.recordingState || {};
+    state.activePitch = state.activeAtBat && recordingState.activePitch
+      ? normalizePitch(recordingState.activePitch)
+      : null;
+    state.activePitchIndex = Number.isInteger(recordingState.activePitchIndex) ? recordingState.activePitchIndex : null;
+    state.activePitchCompleted = recordingState.activePitchCompleted === true;
     resetWorkflowEditState();
     state.pendingProductiveOutOutcome = "";
-    resetStepHistory();
+    state.stepHistory = Array.isArray(recordingState.stepHistory) ? recordingState.stepHistory.slice() : [];
     state.step = state.activeAtBat ? normalizedGame.recordingStep || "at_bat_details" : "at_bat_details";
     homeView.hidden = true;
     reviewListView.hidden = true;
@@ -2493,15 +2584,22 @@ function initGamesPage(games, membershipState = null) {
 
   function getPersistableDraft() {
     syncDraftFields();
-    return normalizeGame(gameLifecycle.withDraftState(
+    const draft = gameLifecycle.withDraftState(
       state.draftGame,
       state.activeAtBat ? cloneAtBatForWorkflow(state.activeAtBat) : null,
       state.step,
-    ));
+    );
+    draft.recordingState = state.activeAtBat ? {
+      activePitch: state.activePitch ? normalizePitch(state.activePitch) : null,
+      activePitchIndex: state.activePitchIndex,
+      activePitchCompleted: state.activePitchCompleted,
+      stepHistory: state.stepHistory.slice(),
+    } : null;
+    return normalizeGame(draft);
   }
 
   function queueDraftAutosave({ immediate = false } = {}) {
-    if (!state.draftGame || !dateInput.value || !opponentInput.value.trim()) {
+    if (!state.draftGame) {
       return Promise.resolve(false);
     }
 
@@ -2509,6 +2607,7 @@ function initGamesPage(games, membershipState = null) {
     const revision = ++state.draftAutosaveRevision;
     const save = async () => {
       const snapshot = getPersistableDraft();
+      state.pendingDeviceWrites += 1;
       state.draftAutosavePromise = state.draftAutosavePromise
         .catch(() => undefined)
         .then(async () => {
@@ -2521,22 +2620,20 @@ function initGamesPage(games, membershipState = null) {
 
       try {
         await state.draftAutosavePromise;
+        state.pendingDeviceWrites = Math.max(0, state.pendingDeviceWrites - 1);
+        state.devicePersistenceFailed = false;
         renderGamesHome();
         return true;
       } catch (error) {
+        state.pendingDeviceWrites = Math.max(0, state.pendingDeviceWrites - 1);
+        state.devicePersistenceFailed = true;
         console.error("Unable to autosave game:", error);
         setMessage("Your latest changes are not saved yet. Check your connection and try again.");
         return false;
       }
     };
 
-    if (immediate) {
-      return save();
-    }
-
-    return new Promise((resolve) => {
-      state.draftAutosaveTimer = window.setTimeout(() => void save().then(resolve), 350);
-    });
+    return save();
   }
 
   function syncDraftFields() {
@@ -2897,6 +2994,7 @@ function initGamesPage(games, membershipState = null) {
 
     state.step = nextStep;
     renderAtBats();
+    void queueDraftAutosave();
   }
 
   function backStep() {
@@ -2919,6 +3017,7 @@ function initGamesPage(games, membershipState = null) {
 
     state.step = previousStep;
     renderAtBats();
+    void queueDraftAutosave();
   }
 
   function resetStepHistory() {
@@ -3117,6 +3216,7 @@ function initGamesPage(games, membershipState = null) {
     handednessSelect.value = state.activeAtBat.pitcherHandedness || "Right-handed";
     handednessSelect.addEventListener("change", () => {
       state.activeAtBat.pitcherHandedness = handednessSelect.value;
+      void queueDraftAutosave();
     });
     handednessLabel.appendChild(handednessText);
     handednessLabel.appendChild(handednessSelect);
@@ -3135,6 +3235,7 @@ function initGamesPage(games, membershipState = null) {
     velocityInput.value = state.activeAtBat.pitcherVelocity || "";
     velocityInput.addEventListener("input", () => {
       state.activeAtBat.pitcherVelocity = velocityInput.value === "" ? "" : Number(velocityInput.value);
+      void queueDraftAutosave();
     });
     velocityLabel.appendChild(velocityText);
     velocityLabel.appendChild(velocityInput);
@@ -5485,8 +5586,8 @@ function initGamesPage(games, membershipState = null) {
     event.preventDefault();
   });
 
-  dateInput.addEventListener("change", () => void queueDraftAutosave());
-  opponentInput.addEventListener("change", () => void queueDraftAutosave());
+  dateInput.addEventListener("input", () => void queueDraftAutosave());
+  opponentInput.addEventListener("input", () => void queueDraftAutosave());
 
   addAtBatButton.addEventListener("click", async () => {
     syncDraftFields();
@@ -5556,12 +5657,26 @@ function initGamesPage(games, membershipState = null) {
       void queueDraftAutosave({ immediate: true });
     }
   });
+  window.addEventListener("beforeunload", (event) => {
+    if (state.pendingDeviceWrites > 0 || state.devicePersistenceFailed) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  });
 
   dateInput.value = getDefaultDate();
 
   const requestedReviewGameId = new URLSearchParams(window.location.search).get("reviewGameId");
-  if (requestedReviewGameId && games.some((game) => getGameStats(game).id === requestedReviewGameId)) {
+  const requestedResumeGameId = new URLSearchParams(window.location.search).get("resumeGameId");
+  const mostRecentDraft = games
+    .filter((game) => gameLifecycle.isInProgress(game))
+    .sort((a, b) => String(b.clientUpdatedAt || b._sync?.updatedAt || "").localeCompare(String(a.clientUpdatedAt || a._sync?.updatedAt || "")))[0];
+  if (requestedResumeGameId && games.some((game) => getGameStats(game).id === requestedResumeGameId)) {
+    showExistingGameRecording(games.find((game) => game.id === requestedResumeGameId));
+  } else if (requestedReviewGameId && games.some((game) => getGameStats(game).id === requestedReviewGameId)) {
     showGameReview(requestedReviewGameId, "home");
+  } else if (mostRecentDraft) {
+    showExistingGameRecording(mostRecentDraft);
   } else {
     showHomeView();
   }
@@ -7195,7 +7310,10 @@ async function bootstrapApplication() {
   }
 
   updateAuthUI();
-  const games = loadGames();
+  const loadedGames = loadGames();
+  const games = new Set(["dashboard", "games"]).has(page)
+    ? loadedGames
+    : loadedGames.filter((game) => !gameLifecycle.isInProgress(game));
 
   if (session?.user && new Set(["dashboard", "games", "all-games", "advanced"]).has(page)) {
     await refreshHlpScoresSafely();

@@ -5942,3 +5942,41 @@ svg.field-selector.spray-chart-field {
     font-size: 18px;
   }
 }
+.save-status {
+  margin: 0.25rem 0 1rem;
+  color: var(--muted-text, #667085);
+  font-size: 0.875rem;
+}
+
+.save-status[data-status="saved"] { color: #287a45; }
+.save-status[data-status="offline"],
+.save-status[data-status="retrying"] { color: #8a5a00; }
+.save-status[data-status="conflict"] { color: #b42318; }
+
+.draft-recovery-panel {
+  border-left: 4px solid #2f7d4a;
+}
+
+.draft-last-saved {
+  margin: 0.35rem 0 0;
+  color: var(--muted-text, #667085);
+  font-size: 0.875rem;
+}
+
+.draft-recovery-list {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.draft-recovery-row {
+  align-items: center;
+  border-top: 1px solid rgba(102, 112, 133, 0.2);
+  display: flex;
+  gap: 1rem;
+  justify-content: space-between;
+  padding-top: 0.75rem;
+}
+
+@media (max-width: 640px) {
+  .draft-recovery-row { align-items: stretch; flex-direction: column; }
+}

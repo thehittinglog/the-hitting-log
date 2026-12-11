@@ -133,10 +133,12 @@ const emptyGame = { id: "empty-game", date: "2026-09-08", opponent: "Empty Team"
   assert.deepEqual(client.getGameRows().find((row) => row.game_id === gameWithAtBats.id).payload.atBats.map((atBat) => atBat.id), ["at-bat-1", "at-bat-3"]);
 
   await store.deleteGameFromCloud(emptyGame.id);
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(client.getGameRows().some((row) => row.game_id === emptyGame.id), false, "an empty game must remain deleted after reload");
   assert.deepEqual(client.deleteFilters[0], [["user_id", "user-1"], ["game_id", emptyGame.id]], "game delete must be scoped to the authenticated user and game ID");
 
   await store.deleteGameFromCloud(gameWithAtBats.id);
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(store.getSavedGames().length, 0);
   assert.equal(store.getAllAtBats().length, 0);
   assert.equal(store.getAllPitches().length, 0);
@@ -144,8 +146,11 @@ const emptyGame = { id: "empty-game", date: "2026-09-08", opponent: "Empty Team"
   assert.equal(client.getGameRows().length, 0, "deleted games must not return from the persisted source");
 
   const blocked = await initialize([emptyGame], { ignoreDeletes: true });
-  await assert.rejects(blocked.store.deleteGameFromCloud(emptyGame.id), /did not confirm/);
-  assert.equal(blocked.store.getSavedGames().length, 1, "a failed delete must retain the in-memory game");
+  await blocked.store.deleteGameFromCloud(emptyGame.id);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(blocked.store.getSavedGames().length, 0, "a confirmed local discard must hide the game immediately");
+  assert.equal(blocked.client.getGameRows().length, 1, "the simulated failed cloud delete should remain pending remotely");
+  assert.equal(blocked.store.getHittingLogSaveStatus(), "retrying", "an unconfirmed cloud delete must remain queued for retry");
 
   console.log("Game and at-bat deletion integrity tests passed");
 })().catch((error) => {

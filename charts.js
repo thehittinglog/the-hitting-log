@@ -15,6 +15,10 @@ const VELOCITY_RANGES_BY_SPORT = {
   baseball: ["60-69", "70-79", "80-89", "90-99", "100-109"],
 };
 
+function getCompletedChartGames(games) {
+  return (Array.isArray(games) ? games : []).filter((game) => game?.status !== "in_progress");
+}
+
 function getSavedChartSportType() {
   const sportType =
     typeof window.getCurrentSportType === "function"
@@ -370,7 +374,7 @@ function renderChartsPage() {
       typeof window.normalizeResultName === "function"
         ? window.normalizeResultName(filterSelect.value)
         : filterSelect.value;
-    const savedGames = typeof window.getSavedGames === "function" ? window.getSavedGames() : [];
+    const savedGames = getCompletedChartGames(typeof window.getSavedGames === "function" ? window.getSavedGames() : []);
     const filteredGames = filterGamesByChartDateRange(savedGames, getChartDateRange(startDateInput, endDateInput));
     const allAtBats = typeof window.getAllAtBats === "function" ? window.getAllAtBats(filteredGames) : [];
     const allPitches = typeof window.getAllPitches === "function" ? window.getAllPitches(filteredGames) : [];
@@ -566,7 +570,7 @@ function isSprayOut(entry) {
   return SPRAY_OUT_OUTCOMES.has(entry.outcome);
 }
 
-function getSprayEntries(games = typeof window.getSavedGames === "function" ? window.getSavedGames() : []) {
+function getSprayEntries(games = getCompletedChartGames(typeof window.getSavedGames === "function" ? window.getSavedGames() : [])) {
   const entries = [];
 
   games.forEach((game) => {
@@ -746,7 +750,7 @@ function renderSprayChartsPage() {
 
   function renderSelectedFilter() {
     const filterId = SPRAY_RESULT_FILTERS.includes(filterSelect.value) ? filterSelect.value : "all";
-    const savedGames = typeof window.getSavedGames === "function" ? window.getSavedGames() : [];
+    const savedGames = getCompletedChartGames(typeof window.getSavedGames === "function" ? window.getSavedGames() : []);
     const filteredGames = filterGamesByChartDateRange(savedGames, getChartDateRange(startDateInput, endDateInput));
     const selectedVelocityRange = velocitySelect.value;
     const selectedHandedness = handednessSelect.value;

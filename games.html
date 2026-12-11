@@ -344,11 +344,12 @@
         <button id="add-at-bat-button" type="button">Add At-Bat</button>
       </div>
       <p id="form-message" class="form-message" aria-live="polite"></p>
+      <p id="save-status" class="save-status" aria-live="polite">All changes saved</p>
 
       <div id="at-bat-list" class="saved-at-bats"></div>
 
       <div id="game-completion-actions" class="builder-actions game-completion-actions" hidden style="display: none;">
-        <button id="save-game-button" type="button">Save Game</button>
+        <button id="save-game-button" type="button" hidden>Save Game</button>
         <button id="finish-game-button" class="secondary-button" type="button">Finish Game</button>
       </div>
       <div id="tournament-game-actions" class="builder-actions tournament-game-actions" hidden style="display: none;">
@@ -365,6 +366,7 @@
   <script src="scripts/age-eligibility.js"></script>
   <script src="scripts/non-proprietary-stats.js"></script>
   <script src="scripts/game-lifecycle.js"></script>
+  <script src="scripts/offline-game-store.js"></script>
   <script src="scripts/data-store.js"></script>
   <script src="scripts/membership.js"></script>
   <script src="scripts/metric-performance.js"></script>
